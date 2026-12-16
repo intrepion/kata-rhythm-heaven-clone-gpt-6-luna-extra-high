@@ -12,7 +12,7 @@ async function main(){
  await new Promise(r=>server.listen(0,'127.0.0.1',r));
  let browser;
  try {
-  browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE || undefined});
+  browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE || undefined,chromiumSandbox:process.env.COVERAGE_LOCAL_SANDBOX==="1"});
   const page=await browser.newPage(), url='http://127.0.0.1:'+server.address().port;
   await page.route('**/*',r=>r.request().url().startsWith(url+'/')?r.continue():r.fulfill({status:204}));
   await page.clock.install();
@@ -79,9 +79,83 @@ async function main(){
   assert.equal(await page.locator('#score-value').innerText(),'88');
   assert.match(await page.locator('#message-kicker').innerText(),/NICE HARVEST/);
   assert.deepEqual(errors,[]);
-  const got=await page.evaluate(()=>globalThis.__coverage__);
   const {createCoverageMap}=require('istanbul-lib-coverage');
-  console.log(JSON.stringify(createCoverageMap(got).getCoverageSummary().data));
+  const map=createCoverageMap(await page.evaluate(()=>globalThis.__coverage__));
+  const controls=await browser.newPage();
+  await controls.route('**/*', r=>r.request().url().startsWith(url+'/')?r.continue():r.fulfill({status:204}));
+  await controls.clock.install();
+  await controls.clock.pauseAt(new Date(Date.now()+1000));
+  await controls.addInitScript(() => {
+    window.audioResumes=0;
+    window.AudioContext=class {
+      currentTime=0; state='suspended'; destination={};
+      constructor(){window.testAudio=this;}
+      resume(){window.audioResumes++;this.state='running';return Promise.resolve();}
+      createOscillator(){
+        const node={frequency:{setValueAtTime(){},exponentialRampToValueAtTime(){}},
+          connect(){return node;},start(){},stop(){}};
+        return node;
+      }
+      createGain(){
+        const node={gain:{setValueAtTime(){},exponentialRampToValueAtTime(){}},
+          connect(){return node;}};
+        return node;
+      }
+    };
+  });
+  await controls.goto(url);
+  await controls.keyboard.press('KeyA');
+  assert.doesNotMatch(await controls.locator('#message-kicker').innerText(),/COUNTING/);
+  await controls.locator('#help-toggle').click();
+  await controls.locator('#help-modal h2').dispatchEvent('click');
+  assert.equal(await controls.locator('#help-modal').isVisible(),true,'click inside preserves help');
+  await controls.locator('#help-modal').dispatchEvent('click');
+  assert.equal(await controls.locator('#help-modal').isVisible(),false,'click backdrop dismisses help');
+  await controls.evaluate(() => {
+    const stage=document.querySelector('#stage');
+    const control=document.createElement('button');
+    stage.append(control);
+    control.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
+    control.remove();
+  });
+  assert.doesNotMatch(await controls.locator('#message-kicker').innerText(),/COUNTING/,'button pointerdown is not a field pick');
+  await controls.locator('#start-button').click();
+  assert.match(await controls.locator('#message-kicker').innerText(),/COUNTING/);
+  await controls.locator('#start-button').dispatchEvent('click');
+  assert.equal(await controls.locator('#round-label').innerText(),'ROUND 01','repeated start cannot reset count-in');
+  assert.equal(await controls.evaluate(()=>window.audioResumes),1);
+  await controls.locator('#sound-toggle').click();
+  await controls.evaluate(()=>{window.testAudio.state='suspended';});
+  await controls.locator('#sound-toggle').click();
+  assert.equal(await controls.evaluate(()=>window.audioResumes),2,'unmuting resumes suspended audio');
+  await controls.clock.runFor(2802);
+  await controls.keyboard.press('Space');
+  await controls.clock.runFor(7750);
+  await controls.keyboard.press('Space');
+  assert.match(await controls.locator('#feedback').innerText(),/HOLD THE BEAT/);
+  await controls.clock.runFor(1650);
+  assert.equal(await controls.locator('#perfect-count').innerText(),'1');
+  await controls.evaluate(()=>{window.testAudio.state='suspended';});
+  await controls.locator('#start-button').click();
+  assert.equal(await controls.evaluate(()=>window.audioResumes),3,'new round resumes existing audio');
+  map.merge(await controls.evaluate(()=>globalThis.__coverage__));
+  await controls.close();
+
+  const incomplete=await browser.newPage();
+  await incomplete.route('**/*', r=>{
+    if (r.request().isNavigationRequest() && r.request().url()===url+'/') {
+      return r.fulfill({contentType:'text/html',body:'<script defer src="/game.js"></script>'});
+    }
+    return r.request().url().startsWith(url+'/')?r.continue():r.fulfill({status:204});
+  });
+  const reported=incomplete.waitForEvent('pageerror');
+  await incomplete.goto(url);
+  assert.match((await reported).message,/Missing rhythm element/);
+  map.merge(await incomplete.evaluate(()=>globalThis.__coverage__));
+  await incomplete.close();
+  assert.deepEqual(map.files(), ['game.ts']);
+  if (process.env.COV_REPORT) fs.writeFileSync(path.resolve(process.env.COV_REPORT), JSON.stringify(map.toJSON()));
+  console.log(JSON.stringify(map.getCoverageSummary().data));
  }finally{if(browser)await browser.close(); await new Promise(r=>server.close(r))}
 }
 main().catch(e=>{console.error(e);process.exitCode=1});
